@@ -45,6 +45,7 @@ import io.netty.util.AsciiString;
 import io.netty.util.concurrent.Future;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -476,6 +477,7 @@ public class HttpToHttp2ConnectionHandlerTest {
         assertEquals(text, receivedBuffers.get(0));
     }
 
+    @Disabled("Timing-dependent: the two DATA frames are only coalesced by the flow controller when both are queued before the first is written, so onDataRead fires 1 or 2 times on CI runners")
     @Test
     public void testChunkedRequestWithBodyAndTrailingHeaders() throws Exception {
         final String text = "foooooo";

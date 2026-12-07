@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test class names to run instead of the full suite (empty runs everything)'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -41,23 +40,26 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     strategy:
+      fail-fast: false
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+            filter-args: "-Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java11-boringssl
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-static"
+            filter-args: "-Pboringssl"
 
     name: ${{ matrix.setup }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -66,22 +68,123 @@ jobs:
             cache-maven-
 
       - name: Build docker image
-        run: docker compose ${{ matrix.docker-compose-build }}
+        run: |
+          # retry only the image build: its yum step downloads from CentOS vault mirrors that drop connections
+          for i in 1 2 3; do docker compose ${{ matrix.docker-compose-build }} && break; [ "$i" = 3 ] && exit 1; sleep 30; done
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS=$(echo "${{ inputs.test-filter }}" | tr ' ' ',')
+            docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "./mvnw -B -ntp ${{ matrix.filter-args }} clean install -Dtest=$TESTS -Dsurefire.failIfNoSpecifiedTests=false -Dio.netty.testsuite.badHost=netty.io -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true" | tee build.output
+          else
+            docker compose ${{ matrix.docker-compose-run }} | tee build.output
+          fi
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Test summary and skipped-test report
+        if: ${{ !cancelled() }}
+        shell: python3 {0}
+        run: |
+          import glob, collections, os, re
+          import xml.etree.ElementTree as ET
+          LEG = '${{ matrix.setup }}'
+          # Why a condition is false on this leg, for skips whose message only names the condition.
+          if LEG.endswith('-boringssl'):
+              OPENSSL = ('netty-tcnative-boringssl-static (-Pboringssl) reports this TLS feature/provider combination '
+                         'as unsupported for the provider pair under test')
+          else:
+              OPENSSL = ('this leg runs upstream ci-build\'s dynamic netty-tcnative (-Dtcnative.classifier=linux-x86_64-fedora) '
+                         'on the CentOS 7 image\'s system OpenSSL, whose feature probe returns false here; '
+                         'the same tests run against BoringSSL in the linux-x86_64-java11-boringssl leg of this workflow')
+          NOTES = [
+              ('NOTE-A', ('OpenSsl.isSessionCacheSupported', 'isAlpnSupported', 'isTlsv13Supported',
+                          'MAX_CERTIFICATE_LIST_BYTES', 'OpenSslCredential.isAvailable', 'isBoringSSL',
+                          'supportKeyManagerAndTLS13'), OPENSSL),
+              ('NOTE-B', ('isWindows()',), 'Windows-only test (Windows hosts-file fallback); this is a Linux runner'),
+          ]
+          src_index = {}
+          for f in sorted(glob.glob('**/src/*/java/**/*.java', recursive=True), key=lambda x: '/src/test/' not in x):
+              src_index.setdefault(os.path.basename(f), f)
+          frame_re = re.compile(r'\((\w+\.java):(\d+)\)')
+          def condition(text):
+              # source text of the first repo frame in the assumption's stack trace
+              for m in frame_re.finditer(text or ''):
+                  path = src_index.get(m.group(1))
+                  if not path:
+                      continue
+                  try:
+                      return open(path, encoding='utf-8').read().splitlines()[int(m.group(2)) - 1].strip()[:110]
+                  except Exception:
+                      return None
+              return None
+          def clean(msg):
+              msg = re.sub(r'^org\.opentest4j\.TestAbortedException:\s*', '', msg)
+              msg = re.sub(r'^Assumption failed:\s*', '', msg)
+              if re.match(r'^public .*\) (throws [\w.$, ]+ )?is @Disabled$', msg):
+                  return '@Disabled in upstream source without a reason string'
+              return msg
+          total = fail = err = skip = 0
+          per_module = collections.Counter()
+          reasons = collections.defaultdict(list)
+          for f in glob.glob('**/target/*-reports/TEST-*.xml', recursive=True):
+              mod = f.split('/target/')[0]
+              root = ET.parse(f).getroot()
+              for tc in root.iter('testcase'):
+                  total += 1
+                  per_module[mod] += 1
+                  if tc.find('failure') is not None:
+                      fail += 1
+                  elif tc.find('error') is not None:
+                      err += 1
+                  else:
+                      s = tc.find('skipped')
+                      if s is not None:
+                          skip += 1
+                          cls = tc.get('classname', '').rsplit('.', 1)[-1]
+                          text = s.text or ''
+                          msg = (s.get('message') or '').strip() or (text.strip().splitlines() or [''])[0]
+                          msg = clean(' '.join(msg.split()))
+                          if not msg or msg.startswith('assumption is not') or msg.startswith('Expecting'):
+                              cond = condition(text)
+                              key = f'assumption `{cond}` is false' if cond else f'unexplained assumption (in {cls})'
+                          else:
+                              key = msg[:420]
+                          for tag, conds, note in NOTES:
+                              if any(c in key for c in conds):
+                                  key = f'{key} [{tag}]'
+                                  break
+                          reasons[key].append(cls + '.' + tc.get('name', '').split('(')[0][:45])
+          print('===== Tests per module =====')
+          print(', '.join(f'{m}: {n}' for m, n in sorted(per_module.items())))
+          print(f'===== Skipped tests by reason, leg {LEG} (count: reason -> examples) =====')
+          for tag, conds, note in NOTES:
+              print(f'{tag}: {note}')
+          for msg, tests in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+              ex = sorted(set(tests))
+              print(f'SKIPPED {len(tests)}: {msg} -> {", ".join(ex[:2])}{" ..." if len(ex) > 2 else ""}')
+          print(f'===== Test summary (all modules), leg {LEG} =====')
+          print(f'Tests run: {total}, Passed: {total - fail - err - skip}, Failures: {fail}, Errors: {err}, Skipped: {skip}')
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
+      - name: Upload netty-handler jars
+        if: ${{ matrix.setup == 'linux-x86_64-java11' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          if-no-files-found: error
+          path: |
+            handler/target/netty-handler-*.jar
+
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
